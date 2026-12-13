@@ -1,86 +1,97 @@
-## PostgreSQL for pybossa
-The database setup is based on postgresql-pgadmin by [awesome-compose](https://github.com/docker/awesome-compose/tree/master/postgresql-pgadmin).  
-It includes the following features:
-- creation of permanent database with automatic initialization of pybossa user and database. Pybossa specific tables are **_not_** created.
-- backup script for (daily) backups of pybossa database inside docker container, which can be added as cronjob
-- pgAdmin web interface available at port 80 (e.g. http://localhost:80).
+# csz-pybossa-database
 
-Project structure:
+Docker Compose stack for the **PostgreSQL database of the CSZ Lab** (PyBossa), with pgAdmin and a backup script. It is based on [awesome-compose/postgresql-pgadmin](https://github.com/docker/awesome-compose/tree/master/postgresql-pgadmin). GitHub repo: [pybossa-postgresql](https://github.com/CitizenScienceCenter/pybossa-postgresql).
+
+## Platform overview
+
+The CSZ Lab (`lab.citizenscience.ch`) is a citizen-science project builder: a Vue single-page app on top of a [PyBossa](https://github.com/Scifabric/pybossa) backend. Each role lives in its own repo and runs as its own Compose stack. In deploy, each stack runs on its own VM. In local dev, all stacks run side by side on one machine.
+
 ```
-.
-├── backup-db.sh
-├── compose.yaml
-├── config
-│   ├── pgadmin
-│   │   ├── .env
-│   │   └── servers.json
-│   ├── postgresql
-│   │   ├── pg_hba.conf
-│   │   └── postgresql.conf
-│   ├── secrets
-│   │   ├── pgadmin_pw.txt
-│   │   ├── postgres_pw.txt
-│   │   └── pybossa_pw.txt
-├── initdb
-│   └── init-user-db.sh
-├── [pgdata] ...
-├── [pgbackup] ...
-└── README.md
+                         Internet (HTTPS)
+                                │
+                     csz-internal-proxy          nginx · TLS · Let's Encrypt
+          ┌─────────────────────┼──────────────────────┐
+          │ /                   │ /pybossa             │ /pgadmin4/
+          ▼                     ▼                      ▼
+  csz-lab-orchestra    csz-pybossa-orchestra ──► csz-pybossa-database
+  nginx serving        nginx → uWSGI → PyBossa   PostgreSQL 16 + pgAdmin
+  csz-lab-app (Vue)    rq worker · scheduler
+                       Redis master/replica/sentinel
+
+  VMs share the private network 192.168.0.0/24; hostnames *.csz.internal come from csz-internal-dns.
+  The browser loads the SPA from / and calls the PyBossa API on the same origin under /pybossa, so there is no CORS.
+```
+
+| Repo | Role |
+|---|---|
+| [csz-internal-proxy](https://github.com/CitizenScienceCenter/csz-internal-proxy) | Public entry point: TLS termination and path routing |
+| [csz-lab-orchestra](https://github.com/CitizenScienceCenter/csz-lab-orchestra) | Frontend stack that builds and serves `csz-lab-app` |
+| [csz-lab-app](https://github.com/CitizenScienceCenter/csz-lab-app) | Vue 2 SPA, the project builder UI (submodule of csz-lab-orchestra) |
+| [csz-pybossa-orchestra](https://github.com/CitizenScienceCenter/csz-pybossa-orchestra) | Backend stack: PyBossa, workers, Redis |
+| **[pybossa-postgresql](https://github.com/CitizenScienceCenter/pybossa-postgresql) (`csz-pybossa-database`)** | **PostgreSQL + pgAdmin, backups (this repo)** |
+| [c3s-internal-dns](https://github.com/CitizenScienceCenter/c3s-internal-dns) (`csz-internal-dns`) | bind9 DNS for `*.csz.internal` |
+| [task-presenter-projects](https://github.com/CitizenScienceCenter/task-presenter-projects) | Task presenter code for individual citizen-science projects |
+| [pybossa](https://github.com/CitizenScienceCenter/pybossa) | CSZ fork of PyBossa (branch `prod` deployed, branch `docker` single-host stack) |
+
+Start order (dev and deploy): **database → pybossa-orchestra → lab-orchestra → proxy**.
+
+## Services
+
+| Service | Image | Ports | Role |
+|---|---|---|---|
+| `postgres` | `postgres:16` | 5432 (published) | Database `pybossa`, owned by user `pybossa`. Healthcheck: `pg_isready -U pybossa -d pybossa` |
+| `pgadmin` | `dpage/pgadmin4` | 8080 (internal only) | Web admin. Served by the proxy under `/pgadmin4/`. The server entry is pre-registered from `config/pgadmin/servers.json` |
+
+Both services join the network **`pybossa-postgres-network`**. This stack creates it, and the dev stacks of csz-pybossa-orchestra and csz-internal-proxy attach to it as an external network. **Start this stack first.**
+
+**This stack creates only the `pybossa` user and database.** The PyBossa tables are created on first start by the `pybossa-worker` container of csz-pybossa-orchestra.
+
+## Repository layout
+
+```
+compose.yaml
+initdb/init-user-db.sh   runs once on an empty data dir: creates user + DB "pybossa"
+backup-db.sh             pg_dumpall into pgbackup/ (run on the host, e.g. via cron)
+config/                  see config/README.md (postgres conf, secrets, pgAdmin)
+pgdata/                  database files (bind mount, gitignored)
+pgbackup/                backups (bind mount, gitignored)
 ```
 
 ## Configuration
 
-### .env
-Before deploying this setup, you need to create docker secrets for POSTGRES_PW, PYBOSSA_PW and PGADMIN_PW. This can either be done by 
-1. creating the secrets manually via docker on the host and linking them as external secrets in [_compose.yaml_](compose.yaml) (recommended for production)
-2. create and configure the following text files in the [_secrets_](config/secrets) folder and docker compose creates the secrets (default & sufficient dev / test)
-- pgadmin_pw.txt: password for pgadmin user (username / email is defined in [_.env_](config/.env))
-- postgres_pw.txt: password for default postgres user
-- pybossa_pw.txt: relevant for initialization script – password for created user pybossa
+See [`config/README.md`](config/README.md). At minimum, create the three password files in `config/secrets/` and set `PGADMIN_DEFAULT_EMAIL` in `config/pgadmin/.env`.
 
-This should be just the plain text password and look something like the following:
-```
-<password>
-```
-Please replace each placeholder <password> by a unique password.
+## Run
 
-### Volume Mounts
-There are three volume mounts defined in [_compose.yaml_](compose.yaml) 
-1. [initdb](initdb) hold the initialization scripts that are only executed on first container run
-2. **pgdata** is the permanent store for the postgresql database on the host system and created on first container run. If the dir exists already and contains a functioning database then that database will be used and the initialization script will be skipped
-3. **pgbackup** is the directory for all backups created by [_backup-db.sh_](backup-db.sh). This could considered to be a mount point for an external disk on the host system to keep backups on a seperate physical drive and avoid filling the instance storage, in case [_backup-db.sh_](backup-db.sh) is configured to run as cronjob.
- 
-### Parameter Adaption
-Analysed with [PGTune](https://pgtune.leopard.in.ua/) and adapted in [postgresql.conf](config/postgresql/postgresql.conf) for 4GB | 4CPU | HDD setup.
-
-## Deploy with docker compose
-When deploying this setup, the pgAdmin web interface will be available at port 80 (e.g. http://localhost:80).  
-On first deployment the [init-user-db.sh](initdb/init-user-db.sh) script will be executed and both the **pgdata** and **pgbackup** dirs are created as volume mount point for the postgresql database. 
-This ensures that the contents of the database are not lost on shutting down the container and that backups are accessible from the host system.
-
-``` shell
-$ docker compose up -d
-Starting postgres ... done
-Starting pgadmin ... done
-```
-Please note: in case the database initialization process should be repeated the **pgdata** dir has to be deleted first. The [init-user-db.sh](initdb/init-user-db.sh) script is only executed if there exists no database already in pgdata! 
-
-## Add postgres database to pgAdmin
-After logging in with your credentials of the **pgadmin_pw.txt** file, you can open your database in pgAdmin, since it has been preconfigured by the [servers.json](config/servers.json). You just need to enter the password from **pybossa_pw.txt** when prompted
-  
-## Expected result
-
-Check containers are running:
-```
-$ docker ps
-CONTAINER ID   IMAGE                           COMMAND                  CREATED             STATUS                 PORTS                                                                                  NAMES
-849c5f48f784   postgres:latest                 "docker-entrypoint.s…"   9 minutes ago       Up 9 minutes           0.0.0.0:5432->5432/tcp, :::5432->5432/tcp                                              postgres
-d3cde3b455ee   dpage/pgadmin4:latest           "/entrypoint.sh"         9 minutes ago       Up 9 minutes           443/tcp, 0.0.0.0:5050->80/tcp, :::5050->80/tcp                                         pgadmin
+```shell
+docker compose up -d
+docker compose ps          # postgres should become "healthy"
 ```
 
-Stop the containers with
-``` shell
-$ docker compose down
-# To delete all data run:
-$ docker compose down -v
+On the **first** start, the data dir `pgdata/` is empty, so Postgres initialises it and runs [`initdb/init-user-db.sh`](initdb/init-user-db.sh). On every later start, the existing `pgdata/` is reused and the init script is skipped. To re-initialise from scratch: `docker compose down && rm -rf pgdata` (**this deletes all data**).
+
+pgAdmin: open `https://<HOST_NAME>/pgadmin4/` (dev: `http://localhost.localdomain/pgadmin4/`) through csz-internal-proxy. Log in with `PGADMIN_DEFAULT_EMAIL` and the password in `pgadmin_pw.txt`. When you open the server, enter the `pybossa` DB password from `pybossa_pw.txt`.
+
+**Deploy** (VM `*-db-primary.csz.internal`): same commands. Port 5432 is published for the backend VM. On OpenStack, set `{ "mtu": 1450 }` in `/etc/docker/daemon.json` first ([details](https://platform9.com/kb/openstack/no-connectivity-to-docker-containers-within-instance)).
+
+## Backup & restore
+
+[`backup-db.sh`](backup-db.sh) runs `pg_dumpall --clean` inside the container. It writes to `/var/lib/postgresql/backup/pybossa_pgbackup_YYYYMMDD.sql`, which is `pgbackup/` on the host. Mount a separate volume on `pgbackup/` (and add it to `/etc/fstab`) so backups don't fill the instance disk.
+
+Daily at 03:00 (crontab of a user in the `docker` group):
 ```
+0 3 * * * cd /path/to/csz-pybossa-database && ./backup-db.sh >> backup.log 2>&1
+```
+Old dumps are not rotated. Delete them yourself, e.g. with `find pgbackup -mtime +30 -delete`.
+
+Restore. This drops and recreates the databases contained in the dump. Stop csz-pybossa-orchestra first, because `DROP DATABASE` fails while there are open connections:
+```shell
+docker exec -i postgres psql -U postgres -f /var/lib/postgresql/backup/pybossa_pgbackup_YYYYMMDD.sql
+```
+User uploads are not in the DB. They live in `uploads/` of csz-pybossa-orchestra.
+
+## Known issues
+
+- `config/postgresql/postgresql.conf` and `pg_hba.conf` are mounted to `/etc/postgresql/`, but Postgres is not started with `-c config_file=…`/`hba_file=…`. **The tuned settings are therefore not active.** The defaults in `pgdata/` apply instead. Fix: add `command: postgres -c config_file=/etc/postgresql/postgresql.conf -c hba_file=/etc/postgresql/pg_hba.conf`.
+- pgAdmin's port 8080 is not published. In the multi-VM deploy, the proxy's upstream `${HOST_PGADMIN}:8080` therefore cannot reach it. It only works when the proxy is on the same Docker network (dev).
+- The DNS zone has `*-db-standby` hosts, but replication is not set up (the replicator user is commented out in `initdb/`).
